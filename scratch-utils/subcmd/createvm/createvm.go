@@ -94,6 +94,16 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A rerun follows a preemption (runonvm's exit 75), so another spot machine
+	// could go the same way; it gets an on-demand one.
+	rerun, err := isRerun(os.Getenv("GOOGLE_VM_RUN_ATTEMPT"))
+	if err != nil {
+		return err
+	}
+	if spot && rerun {
+		fmt.Printf("[createvm] attempt %s reruns a preempted run; creating on demand\n", os.Getenv("GOOGLE_VM_RUN_ATTEMPT"))
+		spot = false
+	}
 	attempts := len(machineTypes) * len(zones)
 	if spot {
 		attempts *= 2
@@ -195,6 +205,20 @@ func parseProvisioningModel(model string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("GOOGLE_VM_PROVISIONING_MODEL %q: want SPOT or STANDARD", model)
+}
+
+// isRerun reports whether GOOGLE_VM_RUN_ATTEMPT, the caller's 0-based count of
+// runs, is past the first. Unset is the first.
+func isRerun(attempt string) (bool, error) {
+	attempt = strings.TrimSpace(attempt)
+	if attempt == "" {
+		return false, nil
+	}
+	count, err := strconv.Atoi(attempt)
+	if err != nil || count < 0 {
+		return false, fmt.Errorf("GOOGLE_VM_RUN_ATTEMPT %q: want a run count from 0", attempt)
+	}
+	return count > 0, nil
 }
 
 // parseMaxRun parses the VM's reclaim deadline. Non-positive is rejected rather
