@@ -33,6 +33,12 @@ func TestSplitPair(t *testing.T) {
 type fakeChecker struct {
 	replies []bool
 	calls   int
+	deletes int
+}
+
+func (checker *fakeChecker) Delete(ctx context.Context, zone, name string) error {
+	checker.deletes++
+	return nil
 }
 
 func (checker *fakeChecker) Preempted(ctx context.Context, zone, name string) (bool, error) {
@@ -68,6 +74,10 @@ func TestExitStatus(t *testing.T) {
 			}
 			if checker.calls != tc.wantCalls {
 				t.Errorf("Preempted called %d times, want %d", checker.calls, tc.wantCalls)
+			}
+			// Only a preempted machine is deleted, so a rerun can take its name.
+			if wantDeletes := map[bool]int{true: 1, false: 0}[tc.want == PreemptedExitCode]; checker.deletes != wantDeletes {
+				t.Errorf("Delete called %d times, want %d", checker.deletes, wantDeletes)
 			}
 		})
 	}

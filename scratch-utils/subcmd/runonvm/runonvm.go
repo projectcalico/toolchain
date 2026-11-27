@@ -244,6 +244,7 @@ func run(ctx context.Context) int {
 // preemptionChecker is the slice of the compute client exitStatus needs.
 type preemptionChecker interface {
 	Preempted(ctx context.Context, zone, name string) (bool, error)
+	Delete(ctx context.Context, zone, name string) error
 }
 
 // exitStatus is the script's own status, unless the run failed because the machine
@@ -268,6 +269,13 @@ func exitStatus(ctx context.Context, checker preemptionChecker, zone, name strin
 			fmt.Fprintf(os.Stderr, "[runonvm] could not check %s for a preemption: %v\n", name, err)
 		} else if preempted {
 			fmt.Fprintf(os.Stderr, "[runonvm] %s was preempted; exiting %d\n", name, PreemptedExitCode)
+			// GCE deletes it anyway; waiting for that frees the name for a rerun's
+			// machine, whose create would otherwise meet a 409.
+			deleteCtx, cancelDelete := context.WithTimeout(ctx, gce.CleanupTimeout)
+			if err := checker.Delete(deleteCtx, zone, name); err != nil {
+				fmt.Fprintf(os.Stderr, "[runonvm] delete preempted %s: %v\n", name, err)
+			}
+			cancelDelete()
 			return PreemptedExitCode
 		}
 		if attempt < checks {
