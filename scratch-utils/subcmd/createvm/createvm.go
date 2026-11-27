@@ -90,9 +90,17 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	spot, err := parseProvisioningModel(util.EnvOr("GOOGLE_VM_PROVISIONING_MODEL", "STANDARD"))
+	if err != nil {
+		return err
+	}
+	attempts := len(machineTypes) * len(zones)
+	if spot {
+		attempts *= 2
+	}
 	// Bound the whole create so an operation that never reaches DONE fails the step
 	// instead of hanging it until the workflow's own timeout.
-	ctx, cancel := context.WithTimeout(ctx, overallTimeout(len(machineTypes)*len(zones)))
+	ctx, cancel := context.WithTimeout(ctx, overallTimeout(attempts))
 	defer cancel()
 
 	cfg := gce.Config{
@@ -112,6 +120,7 @@ func run(ctx context.Context) error {
 		ImageFamily:  util.EnvOr("GOOGLE_VM_IMAGE_FAMILY", "ci-base"),
 		ImageProject: util.EnvOr("GOOGLE_VM_IMAGE_PROJECT", "unique-caldron-775"),
 		MaxRun:       maxRun,
+		Spot:         spot,
 		Labels:       labels,
 	}
 
@@ -119,7 +128,11 @@ func run(ctx context.Context) error {
 	if cfg.Image != "" {
 		from = "image " + cfg.Image
 	}
-	fmt.Printf("[createvm] creating %s (%v) from %s in %s across %v\n", name, cfg.MachineTypes, from, project, cfg.Zones)
+	kind := ""
+	if spot {
+		kind = ", spot first"
+	}
+	fmt.Printf("[createvm] creating %s (%v%s) from %s in %s across %v\n", name, cfg.MachineTypes, kind, from, project, cfg.Zones)
 	zone, err := client.Create(ctx, cfg)
 	if err != nil {
 		return err
@@ -169,6 +182,19 @@ func parseLabels(s string) (map[string]string, error) {
 		return nil, fmt.Errorf("GOOGLE_VM_LABELS: %d labels, more than the 64 GCE allows", len(labels))
 	}
 	return labels, nil
+}
+
+// parseProvisioningModel reports whether GOOGLE_VM_PROVISIONING_MODEL asks for a
+// spot machine first. Anything else is refused rather than read as on-demand, so a
+// typo cannot quietly cost the spot discount.
+func parseProvisioningModel(model string) (bool, error) {
+	switch strings.ToUpper(strings.TrimSpace(model)) {
+	case "SPOT":
+		return true, nil
+	case "STANDARD":
+		return false, nil
+	}
+	return false, fmt.Errorf("GOOGLE_VM_PROVISIONING_MODEL %q: want SPOT or STANDARD", model)
 }
 
 // parseMaxRun parses the VM's reclaim deadline. Non-positive is rejected rather

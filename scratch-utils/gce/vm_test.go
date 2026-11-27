@@ -53,7 +53,7 @@ func TestSourceImage(t *testing.T) {
 // instanceSpec is what actually reaches the API, so make sure the pin survives it.
 func TestInstanceSpecUsesPinnedImage(t *testing.T) {
 	c := &Client{project: "unique-caldron-775"}
-	inst := c.instanceSpec("us-central1-a", "n2-standard-16", Config{
+	inst := c.instanceSpec("us-central1-a", "n2-standard-16", false, Config{
 		Name:         "vm",
 		MachineType:  "n2-standard-16",
 		DiskType:     "pd-ssd",
@@ -73,7 +73,7 @@ func TestInstanceSpecUsesPinnedImage(t *testing.T) {
 // the only way a kind cluster gets the IOPS it wants from one.
 func TestInstanceSpecCarriesMachineTypeAndProvisionedDisk(t *testing.T) {
 	c := &Client{project: "p"}
-	inst := c.instanceSpec("us-central1-b", "n4d-standard-8", Config{
+	inst := c.instanceSpec("us-central1-b", "n4d-standard-8", false, Config{
 		Name:                      "vm",
 		MachineTypes:              []string{"n4d-standard-8", "c3d-standard-8"},
 		DiskType:                  "hyperdisk-balanced",
