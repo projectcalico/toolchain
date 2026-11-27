@@ -3,7 +3,8 @@
 // Package runonvm runs a script on a GCE VM over SSH: the generic "runOn: vm"
 // primitive. It ships files and secrets, runs a script (a FILE, never a command
 // string, so nothing must survive three levels of shell quoting), pulls artifacts
-// back on ANY exit, and exits with the script's own status.
+// back on ANY exit, and exits with the script's own status -- or PreemptedExitCode
+// when GCE preempted the machine under it.
 //
 // Meant to be the `command` of an Argo `script` template: Argo writes `source:` to
 // a temp file and appends its path as the last argument, so that block just runs on
@@ -40,6 +41,18 @@ func (s *stringList) Set(v string) error {
 	*s = append(*s, v)
 	return nil
 }
+
+// PreemptedExitCode is the exit status when GCE preempted the spot machine the
+// script was running on: EX_TEMPFAIL, since the same script may well pass on
+// another machine. It is reported only once the preemption is confirmed.
+const PreemptedExitCode = 75
+
+// preemptionChecks and preemptionWait space out the lookups after a dropped
+// session, since the session can end before GCE has logged the preemption.
+var (
+	preemptionChecks = 3
+	preemptionWait   = 10 * time.Second
+)
 
 // setupTimeout bounds the compute-API phase (find zone, inject key, dial SSH). It
 // deliberately excludes running the script: that is the CI job, and it takes as
@@ -226,13 +239,59 @@ func run(ctx context.Context) int {
 	// runs can share a machine.
 	remotePidFile := "/tmp/runonvm-" + rand.Text() + ".pid"
 	code, err := conn.RunStoppable(ctx, runCmd, remotePidFile, os.Stdout, os.Stderr, stopWait)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", err)
+	return exitStatus(ctx, client, zone, name, code, err)
+}
+
+// preemptionChecker is the slice of the compute client exitStatus needs.
+type preemptionChecker interface {
+	Preempted(ctx context.Context, zone, name string) (bool, error)
+}
+
+// exitStatus is the script's own status, unless the run failed because the machine
+// was preempted: a lost session, or a script killed as the machine went down.
+func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, code int, runErr error) int {
+	if ctx.Err() != nil {
+		return stoppedStatus(code, runErr)
+	}
+	if runErr == nil && code == 0 {
+		fmt.Printf("[runonvm] script finished (rc=0)\n")
+		return 0
+	}
+	checks := 1
+	if runErr != nil {
+		checks = preemptionChecks
+	}
+	for attempt := 1; attempt <= checks; attempt++ {
+		checkCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		preempted, err := checker.Preempted(checkCtx, zone, name)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[runonvm] could not check %s for a preemption: %v\n", name, err)
+		} else if preempted {
+			fmt.Fprintf(os.Stderr, "[runonvm] %s was preempted; exiting %d\n", name, PreemptedExitCode)
+			return PreemptedExitCode
+		}
+		if attempt < checks {
+			time.Sleep(preemptionWait)
+		}
+	}
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", runErr)
 		return 1
 	}
 	fmt.Printf("[runonvm] script finished (rc=%d)\n", code)
-	// A stopped step fails, even if the script exits 0 from its trap.
-	if code == 0 && ctx.Err() != nil {
+	return code
+}
+
+// stoppedStatus is a stopped step's status. It always fails, even when the script
+// exits 0 from its trap, and is never a preemption: the step was stopped, not lost.
+func stoppedStatus(code int, runErr error) int {
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", runErr)
+		return 1
+	}
+	fmt.Printf("[runonvm] script stopped (rc=%d)\n", code)
+	if code == 0 {
 		return 128 + int(syscall.SIGTERM)
 	}
 	return code
