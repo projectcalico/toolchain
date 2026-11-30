@@ -277,19 +277,28 @@ func (c *Client) instanceSpec(zone, machineType string, spot bool, cfg Config) *
 	return inst
 }
 
-// Preempted reports whether GCE preempted the named instance in zone. A preempted
-// spot machine is deleted, so its own state says nothing; the zone's operation log
-// keeps the preemption.
-func (c *Client) Preempted(ctx context.Context, zone, name string) (bool, error) {
+// InstanceID is the numeric ID of the named instance in zone. A rerun's machine
+// takes its name, so only the ID tells one attempt's machine from another's.
+func (c *Client) InstanceID(ctx context.Context, zone, name string) (uint64, error) {
+	inst, err := c.svc.Instances.Get(c.project, zone, name).Context(ctx).Do()
+	if err != nil {
+		return 0, fmt.Errorf("get %s in %s: %w", name, zone, err)
+	}
+	return inst.Id, nil
+}
+
+// Preempted reports whether GCE preempted the instance with this ID in zone. A
+// preempted spot machine is deleted, so its own state says nothing; the zone's
+// operation log keeps the preemption.
+func (c *Client) Preempted(ctx context.Context, zone string, id uint64) (bool, error) {
 	call := c.svc.ZoneOperations.List(c.project, zone).Filter(`operationType="compute.instances.preempted"`)
-	target := "/instances/" + name
 	for {
 		page, err := call.Context(ctx).Do()
 		if err != nil {
 			return false, fmt.Errorf("list preemptions in %s: %w", zone, err)
 		}
 		for _, op := range page.Items {
-			if strings.HasSuffix(op.TargetLink, target) {
+			if op.TargetId == id {
 				return true, nil
 			}
 		}

@@ -31,8 +31,8 @@ type fakeCompute struct {
 	inserts   []string          // "<type> in <zone>[ (spot)]", in order
 	deletes   []string
 	labels    []map[string]string // each insert's instance labels, in order
-	// zone -> target links of compute.instances.preempted operations
-	preempted map[string][]string
+	// zone -> target IDs of compute.instances.preempted operations
+	preempted map[string][]uint64
 	// lateDone is when a late insert's operation finishes: past the per-zone
 	// deadline, inside the second one a landed machine gets.
 	lateDone map[string]time.Time
@@ -61,8 +61,8 @@ func (f *fakeCompute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case zoneAt > 0 && parts[zoneAt+1] == "operations" && len(parts) == zoneAt+2:
 		var ops []*compute.Operation
 		if strings.Contains(r.URL.Query().Get("filter"), "compute.instances.preempted") {
-			for _, link := range f.preempted[parts[zoneAt]] {
-				ops = append(ops, &compute.Operation{OperationType: "compute.instances.preempted", TargetLink: link})
+			for _, id := range f.preempted[parts[zoneAt]] {
+				ops = append(ops, &compute.Operation{OperationType: "compute.instances.preempted", TargetId: id})
 			}
 		}
 		reply(compute.OperationList{Items: ops})
@@ -156,11 +156,14 @@ func (f *fakeCompute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
 			return
 		}
-		reply(compute.Instance{Name: "vm", Status: st})
+		reply(compute.Instance{Name: "vm", Id: fakeInstanceID, Status: st})
 	default:
 		http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusTeapot)
 	}
 }
+
+// fakeInstanceID is the ID every fake instance reports.
+const fakeInstanceID = 42
 
 func newFakeClient(t *testing.T, f *fakeCompute) *Client {
 	t.Helper()
@@ -357,20 +360,30 @@ func TestInstanceSpecScheduling(t *testing.T) {
 }
 
 // Only a preemption of this instance counts: another machine's in the same zone
-// does not.
+// does not, nor one of an earlier machine that had the same name.
 func TestPreempted(t *testing.T) {
-	f := &fakeCompute{instances: map[string]string{}, preempted: map[string][]string{
-		"z-a": {"https://compute.googleapis.com/compute/v1/projects/p/zones/z-a/instances/other-vm"},
-		"z-b": {"https://compute.googleapis.com/compute/v1/projects/p/zones/z-b/instances/vm"},
+	f := &fakeCompute{instances: map[string]string{}, preempted: map[string][]uint64{
+		"z-a": {7},
+		"z-b": {fakeInstanceID},
 	}}
 	client := newFakeClient(t, f)
 	for zone, want := range map[string]bool{"z-a": false, "z-b": true, "z-c": false} {
-		got, err := client.Preempted(context.Background(), zone, "vm")
+		got, err := client.Preempted(context.Background(), zone, fakeInstanceID)
 		if err != nil {
 			t.Fatalf("Preempted(%s): %v", zone, err)
 		}
 		if got != want {
 			t.Errorf("Preempted(%s) = %v, want %v", zone, got, want)
 		}
+	}
+}
+
+func TestInstanceID(t *testing.T) {
+	client := newFakeClient(t, &fakeCompute{instances: map[string]string{"z-a": "RUNNING"}})
+	if id, err := client.InstanceID(context.Background(), "z-a", "vm"); err != nil || id != fakeInstanceID {
+		t.Errorf("InstanceID = %d, %v; want %d", id, err, fakeInstanceID)
+	}
+	if _, err := client.InstanceID(context.Background(), "z-b", "vm"); err == nil {
+		t.Error("InstanceID found a machine that does not exist")
 	}
 }
