@@ -191,3 +191,58 @@ func TestParseLabelsChecksTheDefaults(t *testing.T) {
 		t.Error("an invalid CI_WORKFLOW_LABEL was accepted")
 	}
 }
+
+func TestParseProvisioningModel(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		spot    bool
+		wantErr bool
+	}{
+		{"SPOT", true, false},
+		{"spot", true, false},
+		{" STANDARD ", false, false},
+		{"standard", false, false},
+		{"", false, true},
+		{"PREEMPTIBLE", false, true},
+	} {
+		spot, err := parseProvisioningModel(tc.in)
+		if (err != nil) != tc.wantErr || spot != tc.spot {
+			t.Errorf("parseProvisioningModel(%q) = %v, %v; want %v, error %v", tc.in, spot, err, tc.spot, tc.wantErr)
+		}
+	}
+}
+
+func TestIsRerun(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		rerun   bool
+		wantErr bool
+	}{
+		{"", false, false},
+		{"0", false, false},
+		{"1", true, false},
+		{" 2 ", true, false},
+		{"-1", false, true},
+		{"{{retries}}", false, true},
+	} {
+		rerun, err := isRerun(tc.in)
+		if (err != nil) != tc.wantErr || rerun != tc.rerun {
+			t.Errorf("isRerun(%q) = %v, %v; want %v, error %v", tc.in, rerun, err, tc.rerun, tc.wantErr)
+		}
+	}
+}
+
+// A spot run's rerun is created on demand, and labelled so billing sees it.
+func TestSpotForARerun(t *testing.T) {
+	labels := map[string]string{}
+	if spotFor(true, true, labels) || labels["ci-provisioning"] != "standard" {
+		t.Errorf("rerun: spot or unlabelled (labels %v)", labels)
+	}
+	labels = map[string]string{}
+	if !spotFor(true, false, labels) || len(labels) != 0 {
+		t.Errorf("first run: not spot, or labelled here (labels %v)", labels)
+	}
+	if spotFor(false, true, labels) || len(labels) != 0 {
+		t.Errorf("on-demand step: spot, or labelled (labels %v)", labels)
+	}
+}

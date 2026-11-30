@@ -225,6 +225,52 @@ func (s *SSH) Run(cmd string, stdout, stderr io.Writer) (exitCode int, err error
 	return 0, nil
 }
 
+// RunStoppable is Run for a job that has to be stoppable: cmd runs in a session of
+// its own on the VM, and when ctx ends the whole session gets SIGTERM. Signalling
+// only the shell would not do: bash runs a trap only once its foreground command
+// has exited, so a script's cleanup would wait on the very build it should cut
+// short. It then waits up to stopWait for cmd to exit, which is the time the
+// script's own traps get. pidFile is a VM path to record the session in, unique to
+// this run so a stop cannot signal another run's script.
+func (s *SSH) RunStoppable(ctx context.Context, cmd, pidFile string, stdout, stderr io.Writer, stopWait time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, fmt.Errorf("not started: %w", err)
+	}
+	type result struct {
+		code int
+		err  error
+	}
+	qPid := util.ShellQuote(pidFile)
+	inner := "echo $$ > " + qPid + "; " + cmd
+	done := make(chan result, 1)
+	go func() {
+		code, err := s.Run("setsid -w bash -c "+util.ShellQuote(inner), stdout, stderr)
+		done <- result{code, err}
+	}()
+	select {
+	case res := <-done:
+		return res.code, res.err
+	case <-ctx.Done():
+	}
+	// The deadline covers the signalling too: a connection gone unresponsive would
+	// otherwise hold the stop past the pod's grace period.
+	deadline := time.After(stopWait)
+	go func() {
+		// A stop can arrive before the script has recorded its session, so wait for
+		// it. The session is the shell's pid; a negative pid signals the whole group.
+		signal := `for _ in $(seq 1 20); do if [ -s ` + qPid + ` ]; then exec kill -TERM -- -"$(cat ` + qPid + `)"; fi; sleep 0.5; done; exit 1`
+		if code, err := s.Run(signal, io.Discard, stderr); err != nil || code != 0 {
+			fmt.Fprintf(stderr, "[runonvm] could not signal the script (rc=%d): %v\n", code, err)
+		}
+	}()
+	select {
+	case res := <-done:
+		return res.code, res.err
+	case <-deadline:
+		return -1, fmt.Errorf("the script did not stop within %s of SIGTERM", stopWait)
+	}
+}
+
 // RequireZstd fails unless the VM has the zstd CLI. Every transfer, the job's own
 // script included, needs it, so a script cannot install it; without this check an
 // image lacking it fails mid-upload with a bare "command not found".
