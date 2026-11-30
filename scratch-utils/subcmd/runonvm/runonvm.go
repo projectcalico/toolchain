@@ -48,7 +48,7 @@ const setupTimeout = 10 * time.Minute
 // stopWait is how long a stopped script gets to run its own cleanup (reports,
 // diagnostics). A pod's deadline or cancel arrives as SIGTERM with ArgoCI's
 // default 240s grace period, and the --gets still need time after it.
-const stopWait = 3 * time.Minute
+const stopWait = 2 * time.Minute
 
 // remotePidFile records the script's session, for a stop to signal it.
 const remotePidFile = "/tmp/runonvm.pid"
