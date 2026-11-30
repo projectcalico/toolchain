@@ -3,7 +3,8 @@
 // Package runonvm runs a script on a GCE VM over SSH: the generic "runOn: vm"
 // primitive. It ships files and secrets, runs a script (a FILE, never a command
 // string, so nothing must survive three levels of shell quoting), pulls artifacts
-// back on ANY exit, and exits with the script's own status.
+// back on ANY exit, and exits with the script's own status -- or PreemptedExitCode
+// when GCE preempted the machine under it.
 //
 // Meant to be the `command` of an Argo `script` template: Argo writes `source:` to
 // a temp file and appends its path as the last argument, so that block just runs on
@@ -22,8 +23,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/projectcalico/go-build/scratch-utils/gce"
@@ -38,14 +41,36 @@ func (s *stringList) Set(v string) error {
 	return nil
 }
 
+// PreemptedExitCode is the exit status when GCE preempted the spot machine the
+// script was running on: EX_TEMPFAIL, since the same script may well pass on
+// another machine. It is reported only once the preemption is confirmed.
+const PreemptedExitCode = 75
+
+// preemptionChecks and preemptionWait space out the lookups after a dropped
+// session, since the session can end before GCE has logged the preemption.
+var (
+	preemptionChecks = 3
+	preemptionWait   = 10 * time.Second
+)
+
 // setupTimeout bounds the compute-API phase (find zone, inject key, dial SSH). It
 // deliberately excludes running the script: that is the CI job, and it takes as
 // long as it takes.
 const setupTimeout = 10 * time.Minute
 
+// stopWait is how long a stopped script gets to run its own cleanup (reports,
+// diagnostics). A pod's deadline or cancel arrives as SIGTERM with ArgoCI's
+// default 240s grace period, and the --gets still need time after it.
+const stopWait = 2 * time.Minute
+
+// remotePidFile records the script's session, for a stop to signal it.
+const remotePidFile = "/tmp/runonvm.pid"
+
 // Run executes the runonvm subcommand and returns its exit code.
 func Run() int {
-	return run(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	return run(ctx)
 }
 
 func run(ctx context.Context) int {
@@ -98,6 +123,12 @@ func run(ctx context.Context) int {
 		}
 	}
 
+	instanceID, err := client.InstanceID(setupCtx, zone, name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
+		return 1
+	}
+
 	fmt.Printf("[runonvm] connecting to %s in %s\n", name, zone)
 	conn, err := client.DialSSH(setupCtx, zone, name, *user)
 	if err != nil {
@@ -111,8 +142,14 @@ func run(ctx context.Context) int {
 		return 1
 	}
 
-	// On ANY exit, so a mid-run failure still returns logs.
+	// On ANY exit, so a mid-run failure still returns logs -- unless the machine is
+	// already gone, when each get would only wait on a dead connection.
+	machineGone := false
 	defer func() {
+		if machineGone {
+			fmt.Fprintln(os.Stderr, "[runonvm] the machine is gone; skipping the gets")
+			return
+		}
 		for _, g := range gets {
 			remote, local, ok := splitPair(g)
 			if !ok {
@@ -212,12 +249,72 @@ func run(ctx context.Context) int {
 		runCmd = fmt.Sprintf(". %s && bash %s", util.ShellQuote(remoteEnv), qScript)
 	}
 	fmt.Printf("[runonvm] running %s on %s\n", remoteScript, name)
-	code, err := conn.Run(runCmd, os.Stdout, os.Stderr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", err)
+	code, err := conn.RunStoppable(ctx, runCmd, remotePidFile, os.Stdout, os.Stderr, stopWait)
+	status := exitStatus(ctx, client, zone, name, instanceID, code, err)
+	machineGone = status == PreemptedExitCode
+	return status
+}
+
+// preemptionChecker is the slice of the compute client exitStatus needs.
+type preemptionChecker interface {
+	Preempted(ctx context.Context, zone string, id uint64) (bool, error)
+	Delete(ctx context.Context, zone, name string) error
+}
+
+// exitStatus is the script's own status, unless the run failed because the machine
+// was preempted: a lost session, or a script killed as the machine went down.
+func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, id uint64, code int, runErr error) int {
+	if ctx.Err() != nil {
+		return stoppedStatus(code, runErr)
+	}
+	if runErr == nil && code == 0 {
+		fmt.Printf("[runonvm] script finished (rc=0)\n")
+		return 0
+	}
+	checks := 1
+	if runErr != nil {
+		checks = preemptionChecks
+	}
+	for attempt := 1; attempt <= checks; attempt++ {
+		checkCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		preempted, err := checker.Preempted(checkCtx, zone, id)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[runonvm] could not check %s for a preemption: %v\n", name, err)
+		} else if preempted {
+			fmt.Fprintf(os.Stderr, "[runonvm] %s was preempted; exiting %d\n", name, PreemptedExitCode)
+			// GCE deletes it anyway; waiting for that frees the name for a rerun's
+			// machine, whose create would otherwise meet a 409.
+			deleteCtx, cancelDelete := context.WithTimeout(ctx, gce.CleanupTimeout)
+			if err := checker.Delete(deleteCtx, zone, name); err != nil {
+				fmt.Fprintf(os.Stderr, "[runonvm] delete preempted %s: %v\n", name, err)
+			}
+			cancelDelete()
+			return PreemptedExitCode
+		}
+		if attempt < checks {
+			time.Sleep(preemptionWait)
+		}
+	}
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", runErr)
 		return 1
 	}
 	fmt.Printf("[runonvm] script finished (rc=%d)\n", code)
+	return code
+}
+
+// stoppedStatus is a stopped step's status. It always fails, even when the script
+// exits 0 from its trap, and is never a preemption: the step was stopped, not lost.
+func stoppedStatus(code int, runErr error) int {
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", runErr)
+		return 1
+	}
+	fmt.Printf("[runonvm] script stopped (rc=%d)\n", code)
+	if code == 0 {
+		return 128 + int(syscall.SIGTERM)
+	}
 	return code
 }
 

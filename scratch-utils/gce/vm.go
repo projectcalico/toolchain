@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -38,8 +39,11 @@ type Config struct {
 	ImageFamily               string // e.g. "ubuntu-2404-lts-amd64"
 	ImageProject              string // e.g. "ubuntu-os-cloud"
 	MaxRun                    time.Duration
-	Labels                    map[string]string
-	StartupScript             string // bash run as the GCE startup-script (on the VM)
+	// Spot tries every machine type and zone once as a spot VM before the
+	// on-demand ones. GCE deletes a preempted spot VM; Preempted says whether it did.
+	Spot          bool
+	Labels        map[string]string
+	StartupScript string // bash run as the GCE startup-script (on the VM)
 }
 
 // Client is a compute API client scoped to one project.
@@ -72,36 +76,64 @@ const PerZoneTimeout = 3 * time.Minute
 // max-run-duration GCP reclaims it at -- eventually, since that reclaim is itself an
 // operation and can queue behind a wedged insert. Every attempt's error is
 // reported, not just the last.
+//
+// With Spot set, one pass is made as spot first, whatever each attempt's error,
+// and only then the on-demand one: a shortage of spot capacity is not worth
+// waiting out when an on-demand machine will do.
 func (c *Client) Create(ctx context.Context, cfg Config) (zone string, err error) {
 	if len(cfg.Zones) == 0 {
 		return "", fmt.Errorf("no zones configured")
 	}
-	types := cfg.machineTypes()
-	if len(types) == 0 {
+	if len(cfg.machineTypes()) == 0 {
 		return "", fmt.Errorf("no machine type configured")
 	}
+	var spotErr error
+	if cfg.Spot {
+		spotZone, err := c.createAcross(ctx, cfg, true)
+		if err == nil {
+			return spotZone, nil
+		}
+		spotErr = err
+		fmt.Fprintf(os.Stderr, "[gce] no spot capacity for %s; falling back to on-demand\n", cfg.Name)
+	}
+	standardZone, err := c.createAcross(ctx, cfg, false)
+	if err != nil {
+		return "", fmt.Errorf("could not create %s in any zone: %w", cfg.Name, errors.Join(spotErr, err))
+	}
+	return standardZone, nil
+}
+
+// createAcross makes one pass over every machine type in every zone, as spot or
+// on demand.
+func (c *Client) createAcross(ctx context.Context, cfg Config, spot bool) (string, error) {
+	types := cfg.machineTypes()
+	kind := ""
+	if spot {
+		kind = " (spot)"
+	}
 	var errs []error
-	for _, mt := range types {
-		for _, z := range cfg.Zones {
-			attempt := z
+	for _, machineType := range types {
+		for _, candidate := range cfg.Zones {
+			attempt := candidate
 			if len(types) > 1 {
-				attempt = mt + " in " + z
+				attempt = machineType + " in " + candidate
 			}
+			attempt += kind
 			if err := ctx.Err(); err != nil {
 				errs = append(errs, fmt.Errorf("%s: not attempted: %w", attempt, err))
 				continue
 			}
-			fmt.Fprintf(os.Stderr, "[gce] trying %s as %s in %s\n", cfg.Name, mt, z)
-			err := c.createInZone(ctx, z, mt, cfg)
+			fmt.Fprintf(os.Stderr, "[gce] trying %s as %s in %s%s\n", cfg.Name, machineType, candidate, kind)
+			err := c.createInZone(ctx, candidate, machineType, spot, cfg)
 			if err == nil {
-				return z, nil
+				return candidate, nil
 			}
 			// A 409 is not adopted: every failed attempt has already had its own
 			// machine deleted, so a live one with this name is not this create's.
 			errs = append(errs, fmt.Errorf("%s: %w", attempt, err))
 		}
 	}
-	return "", fmt.Errorf("could not create %s in any zone: %w", cfg.Name, errors.Join(errs...))
+	return "", errors.Join(errs...)
 }
 
 func (cfg Config) machineTypes() []string {
@@ -115,7 +147,7 @@ func (cfg Config) machineTypes() []string {
 }
 
 // createInZone attempts one zone under its own deadline.
-func (c *Client) createInZone(ctx context.Context, zone, machineType string, cfg Config) error {
+func (c *Client) createInZone(ctx context.Context, zone, machineType string, spot bool, cfg Config) error {
 	timeout := PerZoneTimeout
 	if c.zoneTimeout > 0 {
 		timeout = c.zoneTimeout
@@ -123,7 +155,7 @@ func (c *Client) createInZone(ctx context.Context, zone, machineType string, cfg
 	zctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	op, err := c.svc.Instances.Insert(c.project, zone, c.instanceSpec(zone, machineType, cfg)).Context(zctx).Do()
+	op, err := c.svc.Instances.Insert(c.project, zone, c.instanceSpec(zone, machineType, spot, cfg)).Context(zctx).Do()
 	if err != nil {
 		return fmt.Errorf("insert: %w", err)
 	}
@@ -182,11 +214,23 @@ func (c *Client) deleteBestEffort(zone, name string) {
 	}
 }
 
-func (c *Client) instanceSpec(zone, machineType string, cfg Config) *compute.Instance {
+func (c *Client) instanceSpec(zone, machineType string, spot bool, cfg Config) *compute.Instance {
+	labels := cfg.Labels
+	if cfg.Spot {
+		// Billing tells a spot machine from the on-demand fallback by this.
+		labels = maps.Clone(cfg.Labels)
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels["ci-provisioning"] = "standard"
+		if spot {
+			labels["ci-provisioning"] = "spot"
+		}
+	}
 	inst := &compute.Instance{
 		Name:        cfg.Name,
 		MachineType: fmt.Sprintf("zones/%s/machineTypes/%s", zone, machineType),
-		Labels:      cfg.Labels,
+		Labels:      labels,
 		Disks: []*compute.AttachedDisk{{
 			Boot:       true,
 			AutoDelete: true,
@@ -197,7 +241,7 @@ func (c *Client) instanceSpec(zone, machineType string, cfg Config) *compute.Ins
 				ProvisionedIops:       cfg.DiskProvisionedIops,
 				ProvisionedThroughput: cfg.DiskProvisionedThroughput,
 				// Billing reports a disk under its own labels, not its instance's.
-				Labels: cfg.Labels,
+				Labels: labels,
 			},
 		}},
 		// One NAT access config = an ephemeral external IP (SSH from the run step).
@@ -216,14 +260,53 @@ func (c *Client) instanceSpec(zone, machineType string, cfg Config) *compute.Ins
 			{Key: "startup-script", Value: new(cfg.StartupScript)},
 		}}
 	}
-	if cfg.MaxRun > 0 {
+	if cfg.MaxRun > 0 || spot {
 		inst.Scheduling = &compute.Scheduling{
-			ProvisioningModel:         "STANDARD",
+			ProvisioningModel: "STANDARD",
+			// Both a preemption and the deadline delete: a stopped CI machine is only
+			// a disk still being billed.
 			InstanceTerminationAction: "DELETE",
-			MaxRunDuration:            &compute.Duration{Seconds: int64(cfg.MaxRun.Seconds())},
+		}
+		if spot {
+			inst.Scheduling.ProvisioningModel = "SPOT"
+		}
+		if cfg.MaxRun > 0 {
+			inst.Scheduling.MaxRunDuration = &compute.Duration{Seconds: int64(cfg.MaxRun.Seconds())}
 		}
 	}
 	return inst
+}
+
+// InstanceID is the numeric ID of the named instance in zone. A rerun's machine
+// takes its name, so only the ID tells one attempt's machine from another's.
+func (c *Client) InstanceID(ctx context.Context, zone, name string) (uint64, error) {
+	inst, err := c.svc.Instances.Get(c.project, zone, name).Context(ctx).Do()
+	if err != nil {
+		return 0, fmt.Errorf("get %s in %s: %w", name, zone, err)
+	}
+	return inst.Id, nil
+}
+
+// Preempted reports whether GCE preempted the instance with this ID in zone. A
+// preempted spot machine is deleted, so its own state says nothing; the zone's
+// operation log keeps the preemption.
+func (c *Client) Preempted(ctx context.Context, zone string, id uint64) (bool, error) {
+	call := c.svc.ZoneOperations.List(c.project, zone).Filter(`operationType="compute.instances.preempted"`)
+	for {
+		page, err := call.Context(ctx).Do()
+		if err != nil {
+			return false, fmt.Errorf("list preemptions in %s: %w", zone, err)
+		}
+		for _, op := range page.Items {
+			if op.TargetId == id {
+				return true, nil
+			}
+		}
+		if page.NextPageToken == "" {
+			return false, nil
+		}
+		call = call.PageToken(page.NextPageToken)
+	}
 }
 
 // Delete removes the instance and waits for the delete operation to finish. A

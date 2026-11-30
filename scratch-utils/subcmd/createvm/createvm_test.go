@@ -191,3 +191,43 @@ func TestParseLabelsChecksTheDefaults(t *testing.T) {
 		t.Error("an invalid CI_WORKFLOW_LABEL was accepted")
 	}
 }
+
+func TestParseProvisioningModel(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		spot    bool
+		wantErr bool
+	}{
+		{"SPOT", true, false},
+		{"spot", true, false},
+		{" STANDARD ", false, false},
+		{"standard", false, false},
+		{"", false, true},
+		{"PREEMPTIBLE", false, true},
+	} {
+		spot, err := parseProvisioningModel(tc.in)
+		if (err != nil) != tc.wantErr || spot != tc.spot {
+			t.Errorf("parseProvisioningModel(%q) = %v, %v; want %v, error %v", tc.in, spot, err, tc.spot, tc.wantErr)
+		}
+	}
+}
+
+func TestIsRerun(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		rerun   bool
+		wantErr bool
+	}{
+		{"", false, false},
+		{"0", false, false},
+		{"1", true, false},
+		{" 2 ", true, false},
+		{"-1", false, true},
+		{"{{retries}}", false, true},
+	} {
+		rerun, err := isRerun(tc.in)
+		if (err != nil) != tc.wantErr || rerun != tc.rerun {
+			t.Errorf("isRerun(%q) = %v, %v; want %v, error %v", tc.in, rerun, err, tc.rerun, tc.wantErr)
+		}
+	}
+}
