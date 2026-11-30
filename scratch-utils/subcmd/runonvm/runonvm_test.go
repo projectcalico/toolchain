@@ -41,7 +41,7 @@ func (checker *fakeChecker) Delete(ctx context.Context, zone, name string) error
 	return nil
 }
 
-func (checker *fakeChecker) Preempted(ctx context.Context, zone, name string) (bool, error) {
+func (checker *fakeChecker) Preempted(ctx context.Context, zone string, id uint64) (bool, error) {
 	reply := false
 	if checker.calls < len(checker.replies) {
 		reply = checker.replies[checker.calls]
@@ -69,7 +69,7 @@ func TestExitStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := &fakeChecker{replies: tc.replies}
-			if got := exitStatus(context.Background(), checker, "z", "vm", tc.code, tc.runErr); got != tc.want {
+			if got := exitStatus(context.Background(), checker, "z", "vm", 1, tc.code, tc.runErr); got != tc.want {
 				t.Errorf("exitStatus = %d, want %d", got, tc.want)
 			}
 			if checker.calls != tc.wantCalls {
@@ -99,7 +99,7 @@ func TestExitStatusOfAStoppedStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := &fakeChecker{replies: []bool{true}}
-			if got := exitStatus(ctx, checker, "z", "vm", tc.code, tc.runErr); got != tc.want {
+			if got := exitStatus(ctx, checker, "z", "vm", 1, tc.code, tc.runErr); got != tc.want {
 				t.Errorf("exitStatus = %d, want %d", got, tc.want)
 			}
 			if checker.calls != 0 {
