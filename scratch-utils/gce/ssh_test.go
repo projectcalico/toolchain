@@ -561,3 +561,17 @@ func TestRunStoppableReturnsTheExitCode(t *testing.T) {
 		t.Errorf("RunStoppable = %d, %v; want 3, nil", code, err)
 	}
 }
+
+// A run stopped before it started never starts.
+func TestRunStoppableNotStartedOnceStopped(t *testing.T) {
+	conn := testSSH(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := conn.RunStoppable(ctx, "touch "+marker, filepath.Join(t.TempDir(), "pid"), io.Discard, io.Discard, time.Second); err == nil {
+		t.Error("RunStoppable on a stopped context reported no error")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the script ran after the stop")
+	}
+}

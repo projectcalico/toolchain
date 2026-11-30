@@ -230,8 +230,12 @@ func (s *SSH) Run(cmd string, stdout, stderr io.Writer) (exitCode int, err error
 // only the shell would not do: bash runs a trap only once its foreground command
 // has exited, so a script's cleanup would wait on the very build it should cut
 // short. It then waits up to stopWait for cmd to exit, which is the time the
-// script's own traps get. pidFile is a VM path to record the session in.
+// script's own traps get. pidFile is a VM path to record the session in, unique to
+// this run so a stop cannot signal another run's script.
 func (s *SSH) RunStoppable(ctx context.Context, cmd, pidFile string, stdout, stderr io.Writer, stopWait time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, fmt.Errorf("not started: %w", err)
+	}
 	type result struct {
 		code int
 		err  error
@@ -248,14 +252,21 @@ func (s *SSH) RunStoppable(ctx context.Context, cmd, pidFile string, stdout, std
 		return res.code, res.err
 	case <-ctx.Done():
 	}
-	// The session is the shell's pid; a negative pid signals the whole group.
-	if code, err := s.Run(`kill -TERM -- -"$(cat `+qPid+`)"`, io.Discard, stderr); err != nil || code != 0 {
-		fmt.Fprintf(stderr, "[runonvm] could not signal the script (rc=%d): %v\n", code, err)
-	}
+	// The deadline covers the signalling too: a connection gone unresponsive would
+	// otherwise hold the stop past the pod's grace period.
+	deadline := time.After(stopWait)
+	go func() {
+		// A stop can arrive before the script has recorded its session, so wait for
+		// it. The session is the shell's pid; a negative pid signals the whole group.
+		signal := `for _ in $(seq 1 20); do if [ -s ` + qPid + ` ]; then exec kill -TERM -- -"$(cat ` + qPid + `)"; fi; sleep 0.5; done; exit 1`
+		if code, err := s.Run(signal, io.Discard, stderr); err != nil || code != 0 {
+			fmt.Fprintf(stderr, "[runonvm] could not signal the script (rc=%d): %v\n", code, err)
+		}
+	}()
 	select {
 	case res := <-done:
 		return res.code, res.err
-	case <-time.After(stopWait):
+	case <-deadline:
 		return -1, fmt.Errorf("the script did not stop within %s of SIGTERM", stopWait)
 	}
 }

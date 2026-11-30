@@ -19,6 +19,7 @@ package runonvm
 
 import (
 	"context"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"os"
@@ -49,9 +50,6 @@ const setupTimeout = 10 * time.Minute
 // diagnostics). A pod's deadline or cancel arrives as SIGTERM with ArgoCI's
 // default 240s grace period, and the --gets still need time after it.
 const stopWait = 2 * time.Minute
-
-// remotePidFile records the script's session, for a stop to signal it.
-const remotePidFile = "/tmp/runonvm.pid"
 
 // Run executes the runonvm subcommand and returns its exit code.
 func Run() int {
@@ -224,6 +222,9 @@ func run(ctx context.Context) int {
 		runCmd = fmt.Sprintf(". %s && bash %s", util.ShellQuote(remoteEnv), qScript)
 	}
 	fmt.Printf("[runonvm] running %s on %s\n", remoteScript, name)
+	// Records the script's session, for a stop to signal it. Unique to this run, since
+	// runs can share a machine.
+	remotePidFile := "/tmp/runonvm-" + rand.Text() + ".pid"
 	code, err := conn.RunStoppable(ctx, runCmd, remotePidFile, os.Stdout, os.Stderr, stopWait)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", err)
