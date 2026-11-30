@@ -121,6 +121,12 @@ func run(ctx context.Context) int {
 		}
 	}
 
+	instanceID, err := client.InstanceID(setupCtx, zone, name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
+		return 1
+	}
+
 	fmt.Printf("[runonvm] connecting to %s in %s\n", name, zone)
 	conn, err := client.DialSSH(setupCtx, zone, name, *user)
 	if err != nil {
@@ -134,8 +140,14 @@ func run(ctx context.Context) int {
 		return 1
 	}
 
-	// On ANY exit, so a mid-run failure still returns logs.
+	// On ANY exit, so a mid-run failure still returns logs -- unless the machine is
+	// already gone, when each get would only wait on a dead connection.
+	machineGone := false
 	defer func() {
+		if machineGone {
+			fmt.Fprintln(os.Stderr, "[runonvm] the machine is gone; skipping the gets")
+			return
+		}
 		for _, g := range gets {
 			remote, local, ok := splitPair(g)
 			if !ok {
@@ -239,18 +251,20 @@ func run(ctx context.Context) int {
 	// runs can share a machine.
 	remotePidFile := "/tmp/runonvm-" + rand.Text() + ".pid"
 	code, err := conn.RunStoppable(ctx, runCmd, remotePidFile, os.Stdout, os.Stderr, stopWait)
-	return exitStatus(ctx, client, zone, name, code, err)
+	status := exitStatus(ctx, client, zone, name, instanceID, code, err)
+	machineGone = status == PreemptedExitCode
+	return status
 }
 
 // preemptionChecker is the slice of the compute client exitStatus needs.
 type preemptionChecker interface {
-	Preempted(ctx context.Context, zone, name string) (bool, error)
+	Preempted(ctx context.Context, zone string, id uint64) (bool, error)
 	Delete(ctx context.Context, zone, name string) error
 }
 
 // exitStatus is the script's own status, unless the run failed because the machine
 // was preempted: a lost session, or a script killed as the machine went down.
-func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, code int, runErr error) int {
+func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, id uint64, code int, runErr error) int {
 	if ctx.Err() != nil {
 		return stoppedStatus(code, runErr)
 	}
@@ -264,7 +278,7 @@ func exitStatus(ctx context.Context, checker preemptionChecker, zone, name strin
 	}
 	for attempt := 1; attempt <= checks; attempt++ {
 		checkCtx, cancel := context.WithTimeout(ctx, time.Minute)
-		preempted, err := checker.Preempted(checkCtx, zone, name)
+		preempted, err := checker.Preempted(checkCtx, zone, id)
 		cancel()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[runonvm] could not check %s for a preemption: %v\n", name, err)
