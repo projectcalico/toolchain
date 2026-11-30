@@ -127,22 +127,29 @@ func run(ctx context.Context) int {
 		return 1
 	}
 
+	// machineGone is set once the machine is known to have been preempted.
+	machineGone := false
+	// remoteFailure is the status of a failure talking to the machine, which a
+	// preemption mid-setup causes as readily as one mid-run.
+	remoteFailure := func(err error) int {
+		status, preempted := exitStatus(ctx, client, zone, name, instanceID, 1, err)
+		machineGone = preempted
+		return status
+	}
+
 	fmt.Printf("[runonvm] connecting to %s in %s\n", name, zone)
 	conn, err := client.DialSSH(setupCtx, zone, name, *user)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
-		return 1
+		return remoteFailure(err)
 	}
 	defer conn.Close()
 	cancelSetup()
 	if err := conn.RequireZstd(); err != nil {
-		fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
-		return 1
+		return remoteFailure(err)
 	}
 
 	// On ANY exit, so a mid-run failure still returns logs -- unless the machine is
 	// already gone, when each get would only wait on a dead connection.
-	machineGone := false
 	defer func() {
 		if machineGone {
 			fmt.Fprintln(os.Stderr, "[runonvm] the machine is gone; skipping the gets")
@@ -181,8 +188,7 @@ func run(ctx context.Context) int {
 			err = conn.PutFile(local, remote, info.Mode().Perm())
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
-			return 1
+			return remoteFailure(err)
 		}
 		fmt.Printf("[runonvm] put %s -> %s\n", local, remote)
 	}
@@ -198,8 +204,7 @@ func run(ctx context.Context) int {
 			return 1
 		}
 		if err := conn.PutData([]byte(val), remote, 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "runonvm: %v\n", err)
-			return 1
+			return remoteFailure(err)
 		}
 		fmt.Printf("[runonvm] put-env %s -> %s (0600)\n", envVar, remote)
 	}
@@ -228,8 +233,7 @@ func run(ctx context.Context) int {
 		}
 		if haveEnv {
 			if err := conn.PutData([]byte(b.String()), remoteEnv, 0o600); err != nil {
-				fmt.Fprintf(os.Stderr, "runonvm: write env file: %v\n", err)
-				return 1
+				return remoteFailure(fmt.Errorf("write env file: %w", err))
 			}
 		}
 	}
@@ -237,8 +241,7 @@ func run(ctx context.Context) int {
 	// A file, not a command string.
 	remoteScript := path.Join("/tmp", path.Base(script))
 	if err := conn.PutFile(script, remoteScript, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "runonvm: upload script: %v\n", err)
-		return 1
+		return remoteFailure(fmt.Errorf("upload script: %w", err))
 	}
 
 	qScript := util.ShellQuote(remoteScript)
@@ -251,8 +254,8 @@ func run(ctx context.Context) int {
 	// runs can share a machine.
 	remotePidFile := "/tmp/runonvm-" + rand.Text() + ".pid"
 	code, err := conn.RunStoppable(ctx, runCmd, remotePidFile, os.Stdout, os.Stderr, stopWait)
-	status := exitStatus(ctx, client, zone, name, instanceID, code, err)
-	machineGone = status == PreemptedExitCode
+	status, preempted := exitStatus(ctx, client, zone, name, instanceID, code, err)
+	machineGone = preempted
 	return status
 }
 
@@ -263,17 +266,20 @@ type preemptionChecker interface {
 }
 
 // exitStatus is the script's own status, unless the run failed because the machine
-// was preempted: a lost session, or a script killed as the machine went down.
-func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, id uint64, code int, runErr error) int {
+// was preempted: a lost session, or a script killed as the machine went down. It
+// also reports whether a preemption was confirmed, which means the machine is gone.
+func exitStatus(ctx context.Context, checker preemptionChecker, zone, name string, id uint64, code int, runErr error) (int, bool) {
 	if ctx.Err() != nil {
-		return stoppedStatus(code, runErr)
+		return stoppedStatus(code, runErr), false
 	}
 	if runErr == nil && code == 0 {
 		fmt.Printf("[runonvm] script finished (rc=0)\n")
-		return 0
+		return 0, false
 	}
+	// A lost session or a signal's status can come before GCE logs the preemption
+	// behind it, so those are looked up again; a script's own failure once.
 	checks := 1
-	if runErr != nil {
+	if runErr != nil || code > 128 {
 		checks = preemptionChecks
 	}
 	for attempt := 1; attempt <= checks; attempt++ {
@@ -283,7 +289,7 @@ func exitStatus(ctx context.Context, checker preemptionChecker, zone, name strin
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[runonvm] could not check %s for a preemption: %v\n", name, err)
 		} else if preempted {
-			fmt.Fprintf(os.Stderr, "[runonvm] %s was preempted; exiting %d\n", name, PreemptedExitCode)
+			fmt.Fprintf(os.Stderr, "[runonvm] %s was preempted\n", name)
 			// GCE deletes it anyway; waiting for that frees the name for a rerun's
 			// machine, whose create would otherwise meet a 409.
 			deleteCtx, cancelDelete := context.WithTimeout(ctx, gce.CleanupTimeout)
@@ -291,7 +297,12 @@ func exitStatus(ctx context.Context, checker preemptionChecker, zone, name strin
 				fmt.Fprintf(os.Stderr, "[runonvm] delete preempted %s: %v\n", name, err)
 			}
 			cancelDelete()
-			return PreemptedExitCode
+			// A step stopped meanwhile is not rerun.
+			if ctx.Err() != nil {
+				return stoppedStatus(code, runErr), true
+			}
+			fmt.Fprintf(os.Stderr, "[runonvm] exiting %d for a rerun\n", PreemptedExitCode)
+			return PreemptedExitCode, true
 		}
 		if attempt < checks {
 			time.Sleep(preemptionWait)
@@ -299,10 +310,10 @@ func exitStatus(ctx context.Context, checker preemptionChecker, zone, name strin
 	}
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "runonvm: run: %v\n", runErr)
-		return 1
+		return 1, false
 	}
 	fmt.Printf("[runonvm] script finished (rc=%d)\n", code)
-	return code
+	return notPreempted(code), false
 }
 
 // stoppedStatus is a stopped step's status. It always fails, even when the script
@@ -313,8 +324,18 @@ func stoppedStatus(code int, runErr error) int {
 		return 1
 	}
 	fmt.Printf("[runonvm] script stopped (rc=%d)\n", code)
-	if code == 0 {
+	if code == 0 || code == PreemptedExitCode {
 		return 128 + int(syscall.SIGTERM)
+	}
+	return code
+}
+
+// notPreempted keeps a script's own status from reading as a preemption, which the
+// caller would rerun.
+func notPreempted(code int) int {
+	if code == PreemptedExitCode {
+		fmt.Fprintf(os.Stderr, "[runonvm] the script exited %d, which is kept for a preemption; exiting 1\n", code)
+		return 1
 	}
 	return code
 }

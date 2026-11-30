@@ -231,3 +231,18 @@ func TestIsRerun(t *testing.T) {
 		}
 	}
 }
+
+// A spot run's rerun is created on demand, and labelled so billing sees it.
+func TestSpotForARerun(t *testing.T) {
+	labels := map[string]string{}
+	if spotFor(true, true, labels) || labels["ci-provisioning"] != "standard" {
+		t.Errorf("rerun: spot or unlabelled (labels %v)", labels)
+	}
+	labels = map[string]string{}
+	if !spotFor(true, false, labels) || len(labels) != 0 {
+		t.Errorf("first run: not spot, or labelled here (labels %v)", labels)
+	}
+	if spotFor(false, true, labels) || len(labels) != 0 {
+		t.Errorf("on-demand step: spot, or labelled (labels %v)", labels)
+	}
+}

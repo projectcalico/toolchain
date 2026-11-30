@@ -34,10 +34,15 @@ type fakeChecker struct {
 	replies []bool
 	calls   int
 	deletes int
+	// onDelete runs during Delete, for a stop that arrives meanwhile.
+	onDelete func()
 }
 
 func (checker *fakeChecker) Delete(ctx context.Context, zone, name string) error {
 	checker.deletes++
+	if checker.onDelete != nil {
+		checker.onDelete()
+	}
 	return nil
 }
 
@@ -63,14 +68,21 @@ func TestExitStatus(t *testing.T) {
 	}{
 		{"a pass is not looked into", 0, nil, nil, 0, 0},
 		{"a failing script keeps its status", 3, nil, []bool{false}, 3, 1},
+		{"a script's own 75 is no preemption", PreemptedExitCode, nil, []bool{false}, 1, 1},
 		{"a script killed by a preemption", 143, nil, []bool{true}, PreemptedExitCode, 1},
+		{"a script killed before its preemption is logged", 143, nil, []bool{false, true}, PreemptedExitCode, 2},
+		{"a script killed on a live machine", 137, nil, nil, 137, preemptionChecks},
 		{"a lost session on a live machine", 0, lost, nil, 1, preemptionChecks},
 		{"a lost session whose preemption is logged late", 0, lost, []bool{false, true}, PreemptedExitCode, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := &fakeChecker{replies: tc.replies}
-			if got := exitStatus(context.Background(), checker, "z", "vm", 1, tc.code, tc.runErr); got != tc.want {
+			got, preempted := exitStatus(context.Background(), checker, "z", "vm", 1, tc.code, tc.runErr)
+			if got != tc.want {
 				t.Errorf("exitStatus = %d, want %d", got, tc.want)
+			}
+			if preempted != (tc.want == PreemptedExitCode) {
+				t.Errorf("preempted = %v, want %v", preempted, !preempted)
 			}
 			if checker.calls != tc.wantCalls {
 				t.Errorf("Preempted called %d times, want %d", checker.calls, tc.wantCalls)
@@ -94,17 +106,33 @@ func TestExitStatusOfAStoppedStep(t *testing.T) {
 		want   int
 	}{
 		{"a trap that exits 0", 0, nil, 143},
+		{"a trap that exits 75", PreemptedExitCode, nil, 143},
 		{"a script's own failure", 3, nil, 3},
 		{"a lost session", 0, errors.New("session lost"), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := &fakeChecker{replies: []bool{true}}
-			if got := exitStatus(ctx, checker, "z", "vm", 1, tc.code, tc.runErr); got != tc.want {
+			if got, _ := exitStatus(ctx, checker, "z", "vm", 1, tc.code, tc.runErr); got != tc.want {
 				t.Errorf("exitStatus = %d, want %d", got, tc.want)
 			}
 			if checker.calls != 0 {
 				t.Errorf("Preempted called %d times, want 0", checker.calls)
 			}
 		})
+	}
+}
+
+// A step stopped while its preempted machine is being deleted is not rerun, though
+// the machine is still gone.
+func TestExitStatusStoppedDuringTheDelete(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	checker := &fakeChecker{replies: []bool{true}, onDelete: cancel}
+	got, preempted := exitStatus(ctx, checker, "z", "vm", 1, 0, errors.New("session lost"))
+	if got == PreemptedExitCode {
+		t.Errorf("exitStatus = %d, a rerun for a stopped step", got)
+	}
+	if !preempted {
+		t.Error("the preempted machine was not reported gone")
 	}
 }
