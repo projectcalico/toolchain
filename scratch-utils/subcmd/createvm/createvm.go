@@ -102,8 +102,8 @@ func run(ctx context.Context) error {
 	}
 	if spot && rerun {
 		fmt.Printf("[createvm] attempt %s reruns a preempted run; creating on demand\n", os.Getenv("GOOGLE_VM_RUN_ATTEMPT"))
-		spot = false
 	}
+	spot = spotFor(spot, rerun, labels)
 	attempts := len(machineTypes) * len(zones)
 	if spot {
 		attempts *= 2
@@ -205,6 +205,16 @@ func parseProvisioningModel(model string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("GOOGLE_VM_PROVISIONING_MODEL %q: want SPOT or STANDARD", model)
+}
+
+// spotFor is whether to create as spot: not for a rerun, which is labelled as the
+// on-demand machine it is so billing still counts what spot cost the run.
+func spotFor(spot, rerun bool, labels map[string]string) bool {
+	if spot && rerun {
+		labels["ci-provisioning"] = "standard"
+		return false
+	}
+	return spot
 }
 
 // isRerun reports whether GOOGLE_VM_RUN_ATTEMPT, the caller's 0-based count of
