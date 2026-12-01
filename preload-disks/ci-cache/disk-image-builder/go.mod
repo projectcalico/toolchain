@@ -1,6 +1,6 @@
 module github.com/projectcalico/go-build/preload-disks/ci-cache/disk-image-builder
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/GoogleCloudPlatform/compute-daisy v0.0.0-20230929171844-6a3c47dc7a4f
