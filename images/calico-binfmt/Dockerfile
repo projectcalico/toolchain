@@ -1,4 +1,4 @@
-FROM fedora:44 AS qemu
+FROM fedora:45 AS qemu
 
 ARG QEMU_VERSION
 

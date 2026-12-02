@@ -2,7 +2,7 @@ FROM almalinux:9 AS builder
 
 ARG TARGETARCH
 
-ARG PROTOC_VERSION=35.1
+ARG PROTOC_VERSION=36.2
 
 ENV CC=clang
 ENV CXX=clang++
@@ -32,24 +32,24 @@ RUN set -eux; \
     case "${TARGETARCH}" in \
     'amd64') \
         rustup_arch='x86_64-unknown-linux-gnu'; \
-        rustup_sha256='4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10'; \
+        rustup_sha256='b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55'; \
         ;; \
     'arm64') \
         rustup_arch='aarch64-unknown-linux-gnu'; \
-        rustup_sha256='9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792'; \
+        rustup_sha256='9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282'; \
         ;; \
     'ppc64le') \
         rustup_arch='powerpc64le-unknown-linux-gnu'; \
-        rustup_sha256='4bfff85bd3967d988e14567aa9cc6ab0ea386f0ffeff0f9f14d23f0103bf1f97'; \
+        rustup_sha256='d5b321db031525fbee38b736846f07a16df22b354a1964bbb79ff83495dbc0c9'; \
         ;; \
     's390x') \
         rustup_arch='s390x-unknown-linux-gnu'; \
-        rustup_sha256='66c2c132428b6b77803facb02cbdf33b89d20c00bd20da142be8cb651f2e7cd8'; \
+        rustup_sha256='df1762614062280a326ac988019ed1f8ceebeafa5fac95164a7201ff10e31d4b'; \
         ;; \
     *) echo >&2 "error: unsupported architecture '${TARGETARCH}'"; exit 1 ;; \
     esac; \
     \
-    url="https://static.rust-lang.org/rustup/archive/1.29.0/${rustup_arch}/rustup-init"; \
+    url="https://static.rust-lang.org/rustup/archive/1.29.3/${rustup_arch}/rustup-init"; \
     wget --progress=dot:giga "$url"; \
     echo "${rustup_sha256} *rustup-init" | sha256sum -c -; \
     \
