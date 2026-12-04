@@ -8,13 +8,13 @@ FROM almalinux:9 AS builder
 
 ARG TARGETARCH
 
-ARG CONTAINERREGISTRY_VERSION=v0.21.9
+ARG CONTAINERREGISTRY_VERSION=v0.22.1
 ARG CONTROLLER_TOOLS_VERSION=v0.18.0
-ARG GINKGO_VERSION=v2.32.1
-ARG GO_LINT_VERSION=v2.14.0
-ARG MOCKERY_VERSION=3.8.1
+ARG GINKGO_VERSION=v2.35.0
+ARG GO_LINT_VERSION=v2.15.0
+ARG MOCKERY_VERSION=3.9.2
 ARG OCB_VERSION=0.157.0
-ARG PROTOC_VERSION=36.0
+ARG PROTOC_VERSION=36.2
 
 ENV PATH=/usr/local/go/bin:$PATH
 ENV CC=clang
@@ -278,8 +278,8 @@ RUN set -eux; \
     go install github.com/jstemmer/go-junit-report@v1.0.0 && \
     go install github.com/onsi/ginkgo/v2/ginkgo@${GINKGO_VERSION} && \
     go install github.com/wadey/gocovmerge@v0.0.0-20160331181800-b5bfa59ec0ad && \
-    go install golang.org/x/tools/cmd/goimports@v0.50.0 && \
-    go install golang.org/x/tools/cmd/stringer@v0.50.0 && \
+    go install golang.org/x/tools/cmd/goimports@v0.53.0 && \
+    go install golang.org/x/tools/cmd/stringer@v0.53.0 && \
     go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2 && \
     go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12 && \
     go install gotest.tools/gotestsum@v1.13.0 && \
@@ -291,7 +291,7 @@ RUN set -eux; \
     go install k8s.io/code-generator/cmd/informer-gen@v${k8s_libs_version} && \
     go install k8s.io/code-generator/cmd/lister-gen@v${k8s_libs_version} && \
     go install k8s.io/kube-openapi/cmd/openapi-gen@v0.0.0-20261014044854-ca3452a79603 && \
-    go install mvdan.cc/gofumpt@v0.11.0
+    go install mvdan.cc/gofumpt@v0.12.0
 
 # Cleanup module cache after we have built and installed all Go utilities
 RUN go clean -modcache && go clean -cache
