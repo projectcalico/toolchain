@@ -1,6 +1,6 @@
 ARG TARGETARCH=${TARGETARCH}
 
-FROM almalinux:9 AS builder
+FROM almalinux:10 AS builder
 
 ARG TARGETARCH
 
@@ -40,7 +40,7 @@ RUN set -eux; \
     rm /tmp/go.tar.gz
 
 # The amd64 tarball is statically linked. The arm64 one links glibc and
-# libstdc++ dynamically and needs glibc 2.34, which AlmaLinux 9 provides.
+# libstdc++ dynamically and needs GLIBCXX_3.4.30, which rules out AlmaLinux 9.
 RUN set -eux; \
     tinygo_version=$(yq -r .tinygo.version /etc/versions.yaml); \
     tinygo_sha256=$(yq -r ".tinygo.checksum.sha256.${TARGETARCH}" /etc/versions.yaml); \
