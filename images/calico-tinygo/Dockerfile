@@ -20,6 +20,7 @@ RUN dnf install -y \
         bsdtar \
         file \
         git \
+        libstdc++ \
         make \
         wget && \
     dnf clean all
@@ -38,9 +39,8 @@ RUN set -eux; \
     tar -C /usr/local -xzf /tmp/go.tar.gz; \
     rm /tmp/go.tar.gz
 
-# TinyGo upstream tarball is statically linked (file: ELF static; ldd: not a
-# dynamic executable) so the AlmaLinux 9 base does not need to provide
-# matching libstdc++ / glibc — just untar to /usr/local.
+# The amd64 tarball is statically linked. The arm64 one links glibc and
+# libstdc++ dynamically and needs glibc 2.34, which AlmaLinux 9 provides.
 RUN set -eux; \
     tinygo_version=$(yq -r .tinygo.version /etc/versions.yaml); \
     tinygo_sha256=$(yq -r ".tinygo.checksum.sha256.${TARGETARCH}" /etc/versions.yaml); \
@@ -49,6 +49,28 @@ RUN set -eux; \
     echo "${tinygo_sha256}  /tmp/tinygo.tar.gz" | sha256sum -c -; \
     tar -C /usr/local -xzf /tmp/tinygo.tar.gz; \
     rm /tmp/tinygo.tar.gz
+
+# TinyGo builds its own wasi-libc from a fixed source list that leaves out
+# musl's ctype functions (toupper, isdigit_l, ...). Go code never calls them,
+# but prebuilt C and C++ archives do: wasilibs/go-re2 and wasilibs/nottinygc
+# fail to link without them. Add the sources and compile them into every
+# wasip1 build; the linker drops the ones a build does not use.
+RUN set -eux; \
+    musl=lib/wasi-libc/libc-top-half/musl; \
+    wasi_libc_commit=$(yq -r .wasi_libc.commit /etc/versions.yaml); \
+    wasi_libc_sha256=$(yq -r .wasi_libc.checksum.sha256 /etc/versions.yaml); \
+    wget -q -O /tmp/wasi-libc.tar.gz \
+        "https://github.com/WebAssembly/wasi-libc/archive/${wasi_libc_commit}.tar.gz"; \
+    echo "${wasi_libc_sha256}  /tmp/wasi-libc.tar.gz" | sha256sum -c -; \
+    mkdir -p "/usr/local/tinygo/${musl}/src/ctype"; \
+    tar -xzf /tmp/wasi-libc.tar.gz -C "/usr/local/tinygo/${musl}/src/ctype" \
+        --strip-components=5 --wildcards "wasi-libc-${wasi_libc_commit}/libc-top-half/musl/src/ctype/*"; \
+    rm /tmp/wasi-libc.tar.gz; \
+    ctype_files=$(cd /usr/local/tinygo && ls ${musl}/src/ctype/*.c | sort | yq -o=json -I=0 'split(" ")' -); \
+    test "$(echo "${ctype_files}" | yq 'length' -)" -gt 0; \
+    musl="${musl}" ctype_files="${ctype_files}" yq -i -o=json \
+        '.cflags += ["-I{root}/" + strenv(musl) + "/src/internal", "-I{root}/" + strenv(musl) + "/src/include", "-I{root}/" + strenv(musl) + "/arch/wasm32", "-I{root}/" + strenv(musl) + "/arch/generic"] | .["extra-files"] += (strenv(ctype_files) | from_json)' \
+        /usr/local/tinygo/targets/wasip1.json
 
 ENV GOPATH=/go
 ENV PATH=/usr/local/go/bin:/usr/local/tinygo/bin:$PATH
