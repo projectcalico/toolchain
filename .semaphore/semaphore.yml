@@ -143,7 +143,7 @@ blocks:
           commands:
             - make -C images calico-tinygo-image ARCH=$ARCH
             # The fixture links the prebuilt C and C++ archives in
-            # wasilibs/go-re2 v1.6.0, as gateway/coraza-wasm does. It fails
+            # wasilibs/go-re2 v1.7.0, as gateway/coraza-wasm does. It fails
             # here, not in a downstream WAF build, when a TinyGo bump breaks
             # that link or the image loses its musl ctype sources.
             #

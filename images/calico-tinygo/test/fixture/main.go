@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // fixture checks that the calico/tinygo image still links the prebuilt wasm
-// static archives in wasilibs/go-re2 v1.6.0, the last release that ships
+// static archives in wasilibs/go-re2 v1.7.0, the last release that ships
 // them. gateway/coraza-wasm depends on that link. The archives need musl's
 // ctype functions, which the image adds to TinyGo's wasi-libc.
 //
