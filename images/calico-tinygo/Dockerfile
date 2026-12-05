@@ -53,24 +53,17 @@ RUN set -eux; \
 # TinyGo builds its own wasi-libc from a fixed source list that leaves out
 # musl's ctype functions (toupper, isdigit_l, ...). Go code never calls them,
 # but prebuilt C and C++ archives do: wasilibs/go-re2 and wasilibs/nottinygc
-# fail to link without them. Add the sources and compile them into every
-# wasip1 build; the linker drops the ones a build does not use.
+# fail to link without them. TinyGo ships the same sources for its Linux
+# musl targets, so compile those into every wasip1 build; the linker drops
+# the ones a build does not use.
 RUN set -eux; \
-    musl=lib/wasi-libc/libc-top-half/musl; \
-    wasi_libc_commit=$(yq -r .wasi_libc.commit /etc/versions.yaml); \
-    wasi_libc_sha256=$(yq -r .wasi_libc.checksum.sha256 /etc/versions.yaml); \
-    wget -q -O /tmp/wasi-libc.tar.gz \
-        "https://github.com/WebAssembly/wasi-libc/archive/${wasi_libc_commit}.tar.gz"; \
-    echo "${wasi_libc_sha256}  /tmp/wasi-libc.tar.gz" | sha256sum -c -; \
-    mkdir -p "/usr/local/tinygo/${musl}/src/ctype"; \
-    tar -xzf /tmp/wasi-libc.tar.gz -C "/usr/local/tinygo/${musl}/src/ctype" \
-        --strip-components=5 --wildcards "wasi-libc-${wasi_libc_commit}/libc-top-half/musl/src/ctype/*"; \
-    rm /tmp/wasi-libc.tar.gz; \
-    ctype_files=$(cd /usr/local/tinygo && ls ${musl}/src/ctype/*.c | sort | yq -o=json -I=0 'split(" ")' -); \
+    cd /usr/local/tinygo; \
+    wasi_musl=lib/wasi-libc/libc-top-half/musl; \
+    ctype_files=$(ls lib/musl/src/ctype/*.c | sort | yq -o=json -I=0 'split(" ")' -); \
     test "$(echo "${ctype_files}" | yq 'length' -)" -gt 0; \
-    musl="${musl}" ctype_files="${ctype_files}" yq -i -o=json \
-        '.cflags += ["-I{root}/" + strenv(musl) + "/src/internal", "-I{root}/" + strenv(musl) + "/src/include", "-I{root}/" + strenv(musl) + "/arch/wasm32", "-I{root}/" + strenv(musl) + "/arch/generic"] | .["extra-files"] += (strenv(ctype_files) | from_json)' \
-        /usr/local/tinygo/targets/wasip1.json
+    wasi_musl="${wasi_musl}" ctype_files="${ctype_files}" yq -i -o=json \
+        '.cflags += ["-I{root}/" + strenv(wasi_musl) + "/src/internal", "-I{root}/" + strenv(wasi_musl) + "/src/include", "-I{root}/" + strenv(wasi_musl) + "/arch/wasm32", "-I{root}/" + strenv(wasi_musl) + "/arch/generic"] | .["extra-files"] += (strenv(ctype_files) | from_json)' \
+        targets/wasip1.json
 
 ENV GOPATH=/go
 ENV PATH=/usr/local/go/bin:/usr/local/tinygo/bin:$PATH
