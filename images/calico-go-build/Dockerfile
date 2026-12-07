@@ -15,6 +15,7 @@ ARG GO_LINT_VERSION=v2.15.0
 ARG MOCKERY_VERSION=3.9.2
 ARG OCB_VERSION=0.157.0
 ARG PROTOC_VERSION=36.2
+ARG PRETTIER_VERSION=3.6.2
 
 ENV PATH=/usr/local/go/bin:$PATH
 ENV CC=clang
@@ -146,6 +147,13 @@ RUN set -eux; \
             google-cloud-cli \
             google-cloud-cli-docker-credential-gcr; \
     fi
+
+# Formats generated YAML (CRDs) in place of a separate prettier container.
+RUN set -eux; \
+    dnf module enable -y nodejs:22; \
+    dnf install -y nodejs npm; \
+    npm install -g --no-fund --no-audit prettier@${PRETTIER_VERSION}; \
+    npm cache clean --force
 
 RUN dnf clean all
 
