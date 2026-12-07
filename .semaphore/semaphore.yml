@@ -142,34 +142,17 @@ blocks:
         - name: Build and test calico/tinygo
           commands:
             - make -C images calico-tinygo-image ARCH=$ARCH
-            # Compile the test fixture against the just-built image, then
-            # inspect the produced wasm's import section for two failure
-            # classes a downstream consumer (gateway/coraza-wasm) would
-            # otherwise hit:
+            # The fixture links the prebuilt C and C++ archives in
+            # wasilibs/go-re2 v1.7.0, as gateway/coraza-wasm does. It fails
+            # here, not in a downstream WAF build, when a TinyGo bump breaks
+            # that link or the image loses its musl ctype sources.
             #
-            #   1. wasm-ld undefined symbols at link time. The fixture
-            #      imports github.com/wasilibs/{go-re2, go-libinjection}
-            #      and uses each via os.Args-derived input so TinyGo's
-            #      `-opt=2` optimizer cannot prove the calls dead. If a
-            #      TinyGo or wasi-libc bump breaks the prebuilt-archive
-            #      ABI, the build fails here.
+            # cre2.cpp is go-re2's cgo source for native RE2. TinyGo would
+            # compile it and fail on the RE2 headers; the wasm build uses the
+            # prebuilt libcre2.a.
             #
-            #   2. Runtime `missing import: env.cre2_new` on Envoy. The
-            #      assertion below counts `<- env.cre2_*` imports in the
-            #      wasm; with the TinyGo-compatible go-re2 (currently
-            #      v1.6.0) cre2 resolves internally to the bundled
-            #      static archive and the count is zero. wasilibs/go-re2
-            #      v1.8.0+ removed TinyGo support (libre2 now needs
-            #      Abseil with thread sync, which TinyGo's libc++ shim
-            #      does not provide); a bump to such a version produces
-            #      external env.cre2_* imports and the assertion fails
-            #      here, at toolchain-image build time, not during a
-            #      downstream WAF rebuild.
-            #
-            # The Makefile builds the image as `tinygo:latest-amd64`
-            # locally before retagging it as `calico/tinygo:${branch}-amd64`
-            # for the registry. Use the local tag here — the calico/-
-            # prefixed tag uses the branch, not "latest".
+            # The Makefile tags the local image `tinygo:latest-${ARCH}`; the
+            # calico/ tag carries the branch name.
             - |
               docker run --rm \
                 -v "$(pwd)/images/calico-tinygo/test/fixture:/src" \
@@ -177,24 +160,25 @@ blocks:
                 -w /src \
                 tinygo:latest-${ARCH} \
                 sh -c 'go mod download && \
+                  re2=$(go list -m -f "{{.Dir}}" github.com/wasilibs/go-re2) && \
+                  chmod u+w "$re2/internal/cre2" && rm "$re2/internal/cre2/cre2.cpp" && \
                   tinygo build \
                     -target=wasip1 \
                     -gc=precise -opt=2 -scheduler=none \
                     -tags="nottinygc_envoy memoize_builders" \
                     -o /out/fixture.wasm . && \
                   file /out/fixture.wasm | grep -q "WebAssembly"'
+            # A wasm that imports cre2_* from `env` builds but fails to load
+            # in Envoy with "missing import: env.cre2_new".
             - |
-              count=$(docker run --rm -v /tmp:/host ghcr.io/webassembly/wabt:1.0.36 \
-                wasm-objdump -x /host/fixture.wasm | grep -c "<- env.cre2_" || true)
-              if [ "${count:-0}" -ne 0 ]; then
-                echo >&2 "FAIL: fixture wasm has ${count} env.cre2_* imports (expected 0)"
-                echo >&2 "      A wasilibs/go-re2 bump likely lost TinyGo's bundled libcre2.a;"
-                echo >&2 "      this wasm would fail to load in Envoy with 'missing import: env.cre2_new'."
-                docker run --rm -v /tmp:/host ghcr.io/webassembly/wabt:1.0.36 \
-                  wasm-objdump -x /host/fixture.wasm | grep "<- env.cre2_" >&2 || true
+              docker run --rm -v /tmp:/out tinygo:latest-${ARCH} \
+                wasm-opt --all-features --print /out/fixture.wasm > /tmp/fixture.wat
+              grep -q '(import "wasi_snapshot_preview1" ' /tmp/fixture.wat
+              if grep '(import "env" "cre2_' /tmp/fixture.wat >&2; then
+                echo >&2 "FAIL: fixture wasm imports cre2_* from env; libcre2.a was not linked"
                 exit 1
               fi
-              echo "OK: fixture wasm resolves cre2_* internally (no env.cre2_* imports)"
+              echo "OK: fixture wasm resolves cre2_* internally"
           matrix:
             - env_var: ARCH
               values: ["amd64", "arm64"]
