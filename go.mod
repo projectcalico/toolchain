@@ -1,6 +1,6 @@
 module github.com/projectcalico/go-build
 
-go 1.26.3
+go 1.26.12
 
 require (
 	github.com/containerd/platforms v1.0.0-rc.4
