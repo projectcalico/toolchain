@@ -7,6 +7,6 @@ golang:
       ppc64le: 2583e61e6f328806a95eada232b016ef845e8ee0623c71d796873a6da2fe4085
       s390x: 8c5e9f9734743ec4a34ff91fd3fb6a86343b889d3f28fda409917f1c6e946fa3
 kubernetes:
-  version: 1.37.3
+  version: 1.37.4
 llvm:
   version: 22.1.8
