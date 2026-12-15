@@ -74,9 +74,54 @@ calico-base-cd: calico-base-image-all var-require-one-of-CONFIRM-DRYRUN var-requ
 
 CALICO_GO_BUILD_IMAGETAG ?= latest
 
+# Versions from versions.yaml go in as build args, so each Dockerfile stage only
+# depends on the versions it uses (a Go bump does not rebuild the LLVM layer).
+GO_BUILD_VERSIONS := calico-go-build/versions.yaml
+GO_BUILD_ARGS = \
+	--build-arg GOLANG_VERSION=$(shell yq -r '.golang.version' $(GO_BUILD_VERSIONS)) \
+	--build-arg GOLANG_SHA256_AMD64=$(shell yq -r '.golang.checksum.sha256.amd64' $(GO_BUILD_VERSIONS)) \
+	--build-arg GOLANG_SHA256_ARM64=$(shell yq -r '.golang.checksum.sha256.arm64' $(GO_BUILD_VERSIONS)) \
+	--build-arg GOLANG_SHA256_PPC64LE=$(shell yq -r '.golang.checksum.sha256.ppc64le' $(GO_BUILD_VERSIONS)) \
+	--build-arg GOLANG_SHA256_S390X=$(shell yq -r '.golang.checksum.sha256.s390x' $(GO_BUILD_VERSIONS)) \
+	--build-arg KUBERNETES_VERSION=$(shell yq -r '.kubernetes.version' $(GO_BUILD_VERSIONS)) \
+	--build-arg LLVM_VERSION=$(shell yq -r '.llvm.version' $(GO_BUILD_VERSIONS))
+
+# The image is built with one COPY --link layer per component. Reusing those
+# layers across builds needs a persistent build cache, and exporting a cache
+# needs a docker-container buildx builder (the default "docker" driver can't).
+# GO_BUILD_CACHE_FROM/GO_BUILD_CACHE_TO take any --cache-from/--cache-to value,
+# e.g. type=registry,ref=...; the default is a local cache directory, one per
+# arch since each export replaces the directory's index.
+GO_BUILD_BUILDER ?= calico-go-build
+GO_BUILD_CACHE_DIR ?= $(CURDIR)/.buildx-cache/calico-go-build-$(ARCH)
+GO_BUILD_CACHE_FROM ?= $(if $(wildcard $(GO_BUILD_CACHE_DIR)/index.json),type=local$(comma)src=$(GO_BUILD_CACHE_DIR))
+GO_BUILD_CACHE_TO ?= type=local,dest=$(GO_BUILD_CACHE_DIR),mode=max
+GO_BUILD_CACHE_ARGS = \
+	$(if $(GO_BUILD_CACHE_FROM),--cache-from $(GO_BUILD_CACHE_FROM)) \
+	$(if $(GO_BUILD_CACHE_TO),--cache-to $(GO_BUILD_CACHE_TO))
+
+.PHONY: calico-go-build-builder
+calico-go-build-builder:
+	docker buildx inspect $(GO_BUILD_BUILDER) >/dev/null 2>&1 || \
+		docker buildx create --name $(GO_BUILD_BUILDER) --driver docker-container --bootstrap
+
+# The go-base stage is published on its own as calico/go-build:<Go version>
+# (e.g. 1.27.5): Go without LLVM, Kubernetes or the other tools. The full image
+# is built FROM it, so its first layers are go-base's. It is built first, from
+# the same builder, so the full build reuses its layers from the builder's
+# cache. It only reads the exported cache: the full build exports a superset,
+# and an export from this build would replace that cache with less.
+GO_BUILD_GO_VERSION := $(shell yq -r '.golang.version' $(GO_BUILD_VERSIONS))
+GO_BUILD_BASE_LOCAL_TAG := base-latest
+
 .PHONY: calico-go-build-image
-calico-go-build-image: register build scratch-utils-build
-	$(DOCKER_BUILD) -t $(CALICO_GO_BUILD):latest-$(ARCH) -f calico-go-build/Dockerfile calico-go-build/
+calico-go-build-image: register build scratch-utils-build calico-go-build-builder
+	$(DOCKER_BUILD) --builder $(GO_BUILD_BUILDER) $(GO_BUILD_ARGS) \
+		$(if $(GO_BUILD_CACHE_FROM),--cache-from $(GO_BUILD_CACHE_FROM)) \
+		--target go-base -t $(CALICO_GO_BUILD):$(GO_BUILD_BASE_LOCAL_TAG)-$(ARCH) -f calico-go-build/Dockerfile calico-go-build/
+	$(DOCKER_BUILD) --builder $(GO_BUILD_BUILDER) $(GO_BUILD_ARGS) $(GO_BUILD_CACHE_ARGS) \
+		-t $(CALICO_GO_BUILD):latest-$(ARCH) -f calico-go-build/Dockerfile calico-go-build/
+	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) retag-build-images-with-registries VALIDARCHES=$(ARCH) LATEST_IMAGE_TAG=$(GO_BUILD_BASE_LOCAL_TAG) IMAGETAG=base-$(CALICO_GO_BUILD_IMAGETAG)
 	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) retag-build-images-with-registries VALIDARCHES=$(ARCH) IMAGETAG=$(CALICO_GO_BUILD_IMAGETAG)
 
 .PHONY: calico-go-build-image-all
@@ -84,8 +129,17 @@ calico-go-build-image-all: $(addprefix sub-calico-go-build-image-,$(VALIDARCHES)
 sub-calico-go-build-image-%:
 	$(MAKE) calico-go-build-image ARCH=$*
 
+# A release tag build (BRANCH_NAME is <Go version>-llvm...-k8s...[-N]) pushes
+# go-base as :<Go version> first, then the full image. master only pushes the
+# full image, so :<Go version> only changes with a release. A re-release (-N)
+# tag does push it again.
+GO_BUILD_IS_RELEASE = $(filter $(GO_BUILD_GO_VERSION)-%,$(BRANCH_NAME))
+
 .PHONY: calico-go-build-cd
 calico-go-build-cd: calico-go-build-image var-require-one-of-CONFIRM-DRYRUN var-require-all-BRANCH_NAME
+ifneq ($(GO_BUILD_IS_RELEASE),)
+	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) retag-build-images-with-registries push-images-to-registries LATEST_IMAGE_TAG=$(GO_BUILD_BASE_LOCAL_TAG) IMAGETAG=$(GO_BUILD_GO_VERSION) EXCLUDEARCH="$(EXCLUDEARCH)"
+endif
 	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) retag-build-images-with-registries push-images-to-registries IMAGETAG=$(BRANCH_NAME) EXCLUDEARCH="$(EXCLUDEARCH)"
 ifeq ($(BRANCH_NAME),master)
 	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) retag-build-images-with-registries push-images-to-registries IMAGETAG=latest EXCLUDEARCH="$(EXCLUDEARCH)"
@@ -93,6 +147,9 @@ endif
 
 .PHONY: push-calico-go-build-manifests
 push-calico-go-build-manifests: var-require-one-of-CONFIRM-DRYRUN var-require-all-BRANCH_NAME
+ifneq ($(GO_BUILD_IS_RELEASE),)
+	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) push-manifests IMAGETAG=$(GO_BUILD_GO_VERSION) EXCLUDEARCH="$(EXCLUDEARCH)"
+endif
 	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) push-manifests IMAGETAG=$(BRANCH_NAME) EXCLUDEARCH="$(EXCLUDEARCH)"
 ifeq ($(BRANCH_NAME),master)
 	$(MAKE) BUILD_IMAGES=$(CALICO_GO_BUILD) push-manifests IMAGETAG=latest EXCLUDEARCH="$(EXCLUDEARCH)"
