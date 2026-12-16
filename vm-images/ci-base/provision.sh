@@ -35,6 +35,11 @@ retry "${APT[@]}" install --no-install-recommends docker-ce docker-ce-cli contai
 usermod -a -G docker ubuntu
 systemctl enable docker
 
+# --- no unattended upgrades on a CI VM ---------------------------------------
+# Left on, they run in a job's first hour and needrestart restarts containerd under
+# dockerd, failing in-flight pulls and builds. Updates come from rebuilding the image.
+systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+
 # --- go / kind / kubectl / gh (all pinned) ----------------------------------
 # -f on every download: without it curl exits 0 on an HTTP error and writes the
 # error page to the output file, so a 404 would install an HTML "kind" and the
