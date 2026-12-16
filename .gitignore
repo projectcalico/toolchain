@@ -2,4 +2,5 @@
 cmd/bin
 images/calico-binfmt/bin
 images/calico-go-build/bin
+images/.buildx-cache
 images/calico-scratch-utils/bin
